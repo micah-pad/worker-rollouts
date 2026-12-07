@@ -1,0 +1,18 @@
+# Lab namespace with a hard CPU/memory ceiling (the "strict namespace quota" constraint).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dawn-lab
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: team-ceiling
+  namespace: dawn-lab
+spec:
+  hard:
+    requests.cpu: "1"
+    requests.memory: 400Mi
+    limits.cpu: "2"
+    limits.memory: 512Mi
+    pods: "8"

@@ -1,0 +1,72 @@
+# The worker program. It is NOT the thing you fix: the fixes go in the Deployment manifest.
+# What it already supports (and the rough manifest never uses):
+#   - a drain flag: if /tmp/drain exists, it stops taking new jobs
+#   - a busy flag:  /tmp/busy exists while a job is running
+#   - /healthz (alive) and /ready (503 while warming up or draining) on port 8080
+# It has NO SIGTERM handler, like a lot of real workers.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-code
+  namespace: dawn-lab
+data:
+  worker.py: |
+    import os, socket, time, threading, http.server, sys
+    HOST, PORT = os.environ.get("REDIS_HOST", "redis"), 6379
+    JOB_SECONDS = float(os.environ.get("JOB_SECONDS", "40"))
+    WARMUP = float(os.environ.get("WARMUP_SECONDS", "12"))
+    JOB_MB = int(os.environ.get("JOB_MEM_MB", "15"))
+    BIG_EVERY, BIG_MB = int(os.environ.get("BIG_JOB_EVERY", "6")), int(os.environ.get("BIG_JOB_MEM_MB", "70"))
+    POD = os.environ.get("HOSTNAME", "local")
+    def log(*a): print(time.strftime("%H:%M:%S"), POD, *a, flush=True)
+
+    class Redis:  # tiny RESP client so the image needs no extra packages
+        def __init__(s): s.connect()
+        def connect(s):
+            s.sock = socket.create_connection((HOST, PORT), timeout=30); s.f = s.sock.makefile("rb")
+        def cmd(s, *args):
+            out = b"*%d\r\n" % len(args)
+            for a in args:
+                a = str(a).encode(); out += b"$%d\r\n%s\r\n" % (len(a), a)
+            s.sock.sendall(out); return s.read()
+        def read(s):
+            line = s.f.readline().rstrip(b"\r\n"); t, rest = line[:1], line[1:]
+            if t in (b"+", b"-"): return rest.decode()
+            if t == b":": return int(rest)
+            if t == b"$":
+                n = int(rest)
+                if n < 0: return None
+                d = s.f.read(n + 2)[:-2]; return d.decode()
+            if t == b"*":
+                n = int(rest); return None if n < 0 else [s.read() for _ in range(n)]
+            raise IOError("bad reply %r" % line)
+
+    state = {"warm": False}
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(s):
+            if s.path == "/healthz": code = 200
+            elif s.path == "/ready": code = 200 if state["warm"] and not os.path.exists("/tmp/drain") else 503
+            else: code = 404
+            s.send_response(code); s.end_headers(); s.wfile.write(b"%d\n" % code)
+        def log_message(s, *a): pass
+
+    log("starting, warm-up", WARMUP, "s (loading models/config...)")
+    time.sleep(WARMUP)              # health server is not up yet during warm-up
+    threading.Thread(target=http.server.HTTPServer(("", 8080), H).serve_forever, daemon=True).start()
+    state["warm"] = True
+    r = Redis(); log("ready, waiting for jobs")
+    while True:
+        if os.path.exists("/tmp/drain"):
+            time.sleep(1); continue
+        got = r.cmd("BRPOP", "jobs", 2)
+        if not got: continue
+        job = got[1]; n = r.cmd("INCR", "seq")
+        r.cmd("SADD", "started", job); r.cmd("HSET", "owner", job, POD)
+        open("/tmp/busy", "w").write(job)
+        mb = BIG_MB if BIG_EVERY and n % BIG_EVERY == 0 else JOB_MB
+        log("job", job, "start", "(%d MB)" % mb)
+        buf = bytearray(mb * 1024 * 1024)
+        for i in range(0, len(buf), 4096): buf[i] = 1      # really use the memory
+        time.sleep(JOB_SECONDS)
+        r.cmd("SADD", "done", job); os.remove("/tmp/busy"); del buf
+        log("job", job, "done")

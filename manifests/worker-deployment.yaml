@@ -1,0 +1,41 @@
+# Starting manifest for the queue worker (prepared before recording).
+# Deploys and runs on a quiet day; not yet checked against rollouts, node drains or large jobs.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: queue-worker
+  namespace: dawn-lab
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 2        # "faster rollouts"
+      maxSurge: 0
+  selector:
+    matchLabels: {app: queue-worker}
+  template:
+    metadata:
+      labels: {app: queue-worker}
+    spec:
+      terminationGracePeriodSeconds: 10   # shortened so deploys finish quicker
+      containers:
+      - name: worker
+        image: python:3.12-slim
+        command: ["python", "-u", "/app/worker.py"]
+        env:
+        - {name: JOB_SECONDS, value: "40"}
+        - {name: WARMUP_SECONDS, value: "12"}
+        ports: [{containerPort: 8080}]
+        livenessProbe:
+          httpGet: {path: /healthz, port: 8080}
+          initialDelaySeconds: 3
+          periodSeconds: 3
+          failureThreshold: 2
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 200m, memory: 64Mi}
+        volumeMounts: [{name: code, mountPath: /app}]
+      volumes:
+      - name: code
+        configMap: {name: worker-code}
